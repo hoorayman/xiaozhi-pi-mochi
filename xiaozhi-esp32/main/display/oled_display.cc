@@ -8,6 +8,7 @@
 
 #include <esp_log.h>
 #include <esp_err.h>
+#include <esp_random.h>
 #include <esp_lvgl_port.h>
 #include <font_awesome.h>
 
@@ -93,9 +94,54 @@ void OledDisplay::SetupUI() {
     } else {
         SetupUI_128x32();
     }
+
+    if (!face_player_) {
+        face_player_ = new CuteFacePlayer(lv_screen_active(), width_, height_);
+    }
+
+    StartCycling();
+}
+
+void OledDisplay::StartCycling() {
+    if (cycle_timer_) return;
+    cycle_timer_ = lv_timer_create(CycleEmotionCallback, 5000, this);
+}
+
+void OledDisplay::StopCycling() {
+    if (cycle_timer_) {
+        lv_timer_delete(cycle_timer_);
+        cycle_timer_ = nullptr;
+    }
+}
+
+void OledDisplay::CycleEmotionCallback(lv_timer_t* timer) {
+    auto* self = static_cast<OledDisplay*>(lv_timer_get_user_data(timer));
+    if (!self->face_player_) return;
+
+    DisplayLockGuard lock(self);
+
+    if (xTaskGetTickCount() - self->last_external_emotion_tick_ < pdMS_TO_TICKS(30000)) {
+        return;
+    }
+
+    const char* emotions[] = {"neutral", "happy", "loving", "angry", "sad", "sleepy", "confused", "proud"};
+    int idx = esp_random() % (sizeof(emotions) / sizeof(emotions[0]));
+
+    if (self->face_player_->Play(emotions[idx])) {
+        if (self->emotion_label_) {
+            lv_obj_add_flag(self->emotion_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    uint32_t next = 8000 + (esp_random() % 12000);
+    lv_timer_set_period(timer, next);
 }
 
 OledDisplay::~OledDisplay() {
+    StopCycling();
+    delete face_player_;
+    face_player_ = nullptr;
+
     if (content_ != nullptr) {
         lv_obj_del(content_);
     }
@@ -145,6 +191,11 @@ void OledDisplay::Unlock() {
 
 void OledDisplay::SetChatMessage(const char* role, const char* content) {
     DisplayLockGuard lock(this);
+
+    if (face_player_) {
+        face_player_->Stop();
+    }
+
     if (chat_message_label_ == nullptr) {
         return;
     }
@@ -385,11 +436,26 @@ void OledDisplay::SetupUI_128x32() {
 }
 
 void OledDisplay::SetEmotion(const char* emotion) {
-    const char* utf8 = font_awesome_get_utf8(emotion);
     DisplayLockGuard lock(this);
+
+    last_external_emotion_tick_ = xTaskGetTickCount();
+
+    if (face_player_ && face_player_->Play(emotion)) {
+        if (emotion_label_) {
+            lv_obj_add_flag(emotion_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
+    if (face_player_) {
+        face_player_->Stop();
+    }
+
     if (emotion_label_ == nullptr) {
         return;
     }
+    lv_obj_remove_flag(emotion_label_, LV_OBJ_FLAG_HIDDEN);
+    const char* utf8 = font_awesome_get_utf8(emotion);
     if (utf8 != nullptr) {
         lv_label_set_text(emotion_label_, utf8);
     } else {
