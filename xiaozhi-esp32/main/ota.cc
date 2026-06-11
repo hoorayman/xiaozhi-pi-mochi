@@ -87,6 +87,8 @@ esp_err_t Ota::CheckVersion() {
         std::string ws_url = ws_settings.GetString("url");
         if (!ws_url.empty() && ws_url.find("ws://") != std::string::npos) {
             ESP_LOGI(TAG, "User-set websocket URL found, skipping OTA check");
+            has_websocket_config_ = true;
+            has_server_time_ = true;
             return ESP_OK;
         }
     }

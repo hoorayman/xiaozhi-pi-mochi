@@ -29,9 +29,13 @@ interface DeviceSession {
   abortController: AbortController | null;
   chatHistory: Array<{ role: string; content: string }>;
   systemPrompt: string;
+  wasSpeaking: boolean;
+  silenceStart: number | null;
+  listenStart: number;
 }
 
 const sessions = new Map<string, DeviceSession>();
+let globalSystemPrompt = "";
 
 function log(tag: string, msg: string) {
   console.log(`[xiaozhi:${tag}] ${msg}`);
@@ -107,11 +111,9 @@ function ensurePyHelper(): string {
     'import sys, json, subprocess, tempfile, os, struct, av',
     'MODE = sys.argv[1]',
     '',
-    'def asr(inp):',
+    'def parse_opus(inp):',
     '    with open(inp,"rb") as f: d = f.read()',
-    '    if not d: print(json.dumps({"text":""})); return',
-    '    # Parse raw Opus packets: [4-byte count][4-byte len+data]*',
-    '    if len(d) < 4: print(json.dumps({"text":""})); return',
+    '    if not d or len(d)<4: return []',
     '    cnt = struct.unpack(">I",d[0:4])[0]',
     '    off = 4; pkts = []',
     '    for _ in range(cnt):',
@@ -119,46 +121,98 @@ function ensurePyHelper(): string {
     '        plen = struct.unpack(">I",d[off:off+4])[0]; off+=4',
     '        if off+plen > len(d): break',
     '        pkts.append(d[off:off+plen]); off+=plen',
-    '    if not pkts: print(json.dumps({"text":""})); return',
-    '    # Wrap in OGG container using ffmpeg subprocess',
-    '    t = tempfile.NamedTemporaryFile(suffix=".opus",delete=False)',
-    '    t.close()',
-    '    w = tempfile.NamedTemporaryFile(suffix=".wav",delete=False)',
-    '    w.close()',
+    '    return pkts',
+    '',
+    'def decode_to_wav(pkts):',
+    '    t = tempfile.NamedTemporaryFile(suffix=".opus",delete=False); t.close()',
+    '    w = tempfile.NamedTemporaryFile(suffix=".wav",delete=False); w.close()',
     '    try:',
-    '        # Write raw packets to temp, use Python to build OGG',
-    '        import av',
     '        out = av.open(t.name, "w", format="opus")',
     '        s = out.add_stream("opus", rate=16000)',
     '        pts = 0',
     '        for pd in pkts:',
     '            pkt = av.Packet(pd)',
     '            pkt.stream = s; pkt.pts = pts; pkt.dts = pts; pkt.duration = 960',
-    '            out.mux(pkt)',
-    '            pts += 960',
+    '            out.mux(pkt); pts += 960',
     '        out.close()',
-    '        # Now decode with ffmpeg to WAV',
     '        subprocess.run(["ffmpeg","-y","-i",t.name,"-f","wav","-ar","16000","-ac","1",w.name],',
     '            check=True, capture_output=True, timeout=30)',
-    '        from faster_whisper import WhisperModel',
-    '        m = WhisperModel("base",device="cpu",compute_type="int8")',
-    '        segs,_ = m.transcribe(w.name, beam_size=5, language="zh")',
-    '        print(json.dumps({"text":"".join(s.text for s in segs)}))',
+    '        return w.name',
+    '    finally:',
+    '        try: os.unlink(t.name)',
+    '        except: pass',
+    '',
+    'def vad(inp):',
+    '    pkts = parse_opus(inp)',
+    '    if len(pkts)<3: print(json.dumps({"speaking":False,"rms":0})); return',
+    '    wav = decode_to_wav(pkts)',
+    '    if not wav: print(json.dumps({"speaking":False,"rms":0})); return',
+    '    try:',
+    '        import struct, math, os, tempfile',
+    '        nf_path = os.path.join(tempfile.gettempdir(),"xz-py","noise_floor.txt")',
+    '        with open(wav,"rb") as f: raw = f.read()',
+    '        pcm_data = raw[44:]',
+    '        shorts = struct.unpack(f"<{len(pcm_data)//2}h", pcm_data)',
+    '        chunk_sz = 1600',
+    '        chunk_rms = []',
+    '        for i in range(0, len(shorts), chunk_sz):',
+    '            chunk = shorts[i:i+chunk_sz]',
+    '            if len(chunk) < 800: continue',
+    '            rms = math.sqrt(sum(s*s for s in chunk)/len(chunk))',
+    '            chunk_rms.append(rms)',
+    '        if not chunk_rms: print(json.dumps({"speaking":False,"rms":0})); return',
+    '        noise = min(chunk_rms)',
+    '        try:',
+    '            with open(nf_path) as nf: old_nf = float(nf.read().strip())',
+    '        except: old_nf = 99999',
+    '        new_nf = min(old_nf, noise)',
+    '        try:',
+    '            with open(nf_path,"w") as nf: nf.write(str(new_nf))',
+    '        except: pass',
+    '        thresh = new_nf * 2.5 + 1000',
+    '        active = sum(1 for r in chunk_rms if r > thresh)',
+    '        speaking = active >= max(1, len(chunk_rms)//4)',
+    '        print(json.dumps({"speaking":speaking,"rms":round(sum(chunk_rms)/len(chunk_rms),1),"active":active,"total":len(chunk_rms),"nf":round(new_nf,1)}))',
+    '    except Exception as e:',
+    '        print(json.dumps({"speaking":False,"rms":0,"error":str(e)}))',
+    '    finally:',
+    '        try: os.unlink(wav)',
+    '        except: pass',
+    '',
+    'def asr(inp):',
+    '    pkts = parse_opus(inp)',
+    '    if not pkts: print(json.dumps({"text":""})); return',
+    '    wav = decode_to_wav(pkts)',
+    '    if not wav: print(json.dumps({"text":""})); return',
+    '    try:',
+    '        import speech_recognition as sr',
+    '        r = sr.Recognizer()',
+    '        with sr.AudioFile(wav) as source:',
+    '            r.adjust_for_ambient_noise(source, duration=0.5)',
+    '            audio = r.record(source)',
+    '        try:',
+    '            text = r.recognize_google(audio, language="zh-CN")',
+    '            print(json.dumps({"text":text}))',
+    '        except sr.UnknownValueError:',
+    '            print(json.dumps({"text":""}))',
+    '        except sr.RequestError as e:',
+    '            print(json.dumps({"text":"","error":str(e)}))',
     '    except Exception as e:',
     '        print(json.dumps({"text":"","error":str(e)}))',
     '    finally:',
-    '        for p in [t.name,w.name]:',
-    '            try: os.unlink(p)',
-    '            except: pass',
+    '        try: os.unlink(wav)',
+    '        except: pass',
     '',
     'def tts(inp, out, sr):',
     '    with open(inp,"r",encoding="utf-8") as f: txt = f.read().strip()',
     '    if not txt: open(out,"wb").close(); return',
     '    m = tempfile.NamedTemporaryFile(suffix=".mp3",delete=False); m.close()',
     '    o = tempfile.NamedTemporaryFile(suffix=".opus",delete=False); o.close()',
+    '    voice = os.environ.get("XIAOZHI_TTS_VOICE", "zh-CN-XiaoyiNeural")',
+    '    pitch = os.environ.get("XIAOZHI_TTS_PITCH", "+20Hz")',
     '    try:',
-    '        try: subprocess.run(["uvx","edge-tts","--text",txt,"--write-media",m.name,"--voice","zh-CN-XiaoxiaoNeural"],check=True,capture_output=True,timeout=30)',
-    '        except: subprocess.run(["python","-m","edge_tts","--text",txt,"--write-media",m.name,"--voice","zh-CN-XiaoxiaoNeural"],check=True,capture_output=True,timeout=30)',
+    '        try: subprocess.run(["uvx","edge-tts","--text",txt,"--write-media",m.name,"--voice",voice,"--pitch",pitch],check=True,capture_output=True,timeout=30)',
+    '        except: subprocess.run(["python","-m","edge_tts","--text",txt,"--write-media",m.name,"--voice",voice,"--pitch",pitch],check=True,capture_output=True,timeout=30)',
     '        subprocess.run(["ffmpeg","-y","-i",m.name,"-f","opus","-ar",str(sr),"-ac","1","-frame_duration","60",o.name],check=True,capture_output=True,timeout=30)',
     '        # Extract raw Opus packets from OGG',
     '        frames = []',
@@ -179,16 +233,16 @@ function ensurePyHelper(): string {
     '',
     'if MODE=="asr": asr(sys.argv[2])',
     'elif MODE=="tts": tts(sys.argv[2],sys.argv[3],int(sys.argv[4]))',
+    'elif MODE=="vad": vad(sys.argv[2])',
   ].join("\n"));
   return audioPyHelper;
 }
-
 async function asrOpus(opusPackets: Buffer[]): Promise<string> {
   const d = mkdtempSync(join(tmpdir(), "xz-asr-"));
   const rawPath = join(d, "audio.raw");
+  log("asr", `processing ${opusPackets.length} packets, ${opusPackets.reduce((s, b) => s + b.length, 0)} bytes`);
 
   try {
-    // Write packets as: [4-byte count][4-byte len+data]*
     const header = Buffer.alloc(4);
     header.writeUInt32BE(opusPackets.length);
     const parts = [header];
@@ -200,12 +254,23 @@ async function asrOpus(opusPackets: Buffer[]): Promise<string> {
     writeFileSync(rawPath, Buffer.concat(parts));
 
     const py = ensurePyHelper();
+    log("asr", "running faster-whisper...");
     const out = execSync(`python "${py}" asr "${rawPath}"`, { timeout: 300000 }).toString().trim();
+    log("asr", `python output: ${out.slice(0, 200)}`);
     const r = JSON.parse(out);
-    if (r.error) log("asr", `py error: ${r.error}`);
-    return (r.text || "").trim();
-  } catch (e: any) { log("asr", `error: ${e.message}`); return ""; }
-  finally { try { execSync(`del /f /q "${d}" 2>nul`, { shell: "cmd.exe" }); } catch { } }
+    if (r.error) {
+      log("asr", `py error: ${r.error}`);
+      return "";
+    }
+    const text = (r.text || "").trim();
+    log("asr", text ? `recognized: ${text}` : "empty result");
+    return text;
+  } catch (e: any) {
+    log("asr", `error: ${e.message}`);
+    return "";
+  } finally {
+    try { execSync(`del /f /q "${d}" 2>nul`, { shell: "cmd.exe" }); } catch { }
+  }
 }
 
 async function ttsToOpusFrames(text: string, sampleRate: number): Promise<Buffer[]> {
@@ -242,80 +307,106 @@ async function llmChat(messages: Array<{ role: string; content: string }>, syste
   const settings = getPiSettings();
   const apiKey = getApiKey();
   const sp = systemPrompt || DEFAULT_SYSTEM_PROMPT;
+  log("llm", `${settings.provider}/${settings.model}`);
 
   try {
     const { streamSimple, getModel } = await import("@earendil-works/pi-ai");
     const model = getModel(settings.provider as any, settings.model as any);
     if (!model) throw new Error("model not found");
 
-    let out = "";
-    const s = streamSimple(model, {
-      systemPrompt: sp,
-      messages: messages.map((m) => ({ role: m.role as "user" | "assistant", content: m.content, timestamp: Date.now() })),
-    }, { apiKey, signal });
+    // Pi-ai expects assistant message content as Content[] (array), not string
+    const piMessages = messages.map(m => ({
+      role: m.role,
+      content: [{ type: "text" as const, text: m.content }],
+      timestamp: Date.now(),
+    }));
 
-    for await (const ev of s) { if (ev.type === "text") out += ev.text; }
+    let out = "";
+    for await (const ev of streamSimple(model, {
+      systemPrompt: sp,
+      messages: piMessages,
+    }, { apiKey, signal })) {
+      if (ev.type === "text_delta") out += ev.delta;
+    }
     return out.trim();
   } catch (e: any) {
     log("llm", `pi-ai: ${e.message}, fallback to direct API`);
-
     const baseUrl = settings.provider === "opencode-go"
-      ? "https://api.opencode.ai/v1" : "https://api.openai.com/v1";
-
-    const r = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({ model: settings.model, messages: [{ role: "system", content: sp }, ...messages], max_tokens: 200 }),
-      signal,
-    });
-    if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
-    return ((await r.json() as any).choices?.[0]?.message?.content || "").trim();
+      ? "https://opencode.ai/zen/go/v1" : "https://api.openai.com/v1";
+    try {
+      const r = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ model: settings.model, messages: [{ role: "system", content: sp }, ...messages], max_tokens: 200 }),
+        signal,
+      });
+      if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+      return ((await r.json() as any).choices?.[0]?.message?.content || "").trim();
+    } catch (e2: any) {
+      log("llm", `fallback failed: ${e2.message}`);
+      return "";
+    }
   }
 }
 
-async function processPipeline(session: DeviceSession) {
+async function processPipeline(session: DeviceSession, resume = true) {
   if (session.audioBuffer.length === 0) return;
   session.state = "speaking";
   const packets = session.audioBuffer.splice(0);
 
   sendJson(session.ws, { type: "stt", session_id: session.sessionId, text: "..." });
 
-  const text = await asrOpus(packets);
-  if (!text) { session.state = "idle"; return; }
-
-  log("asr", text);
-  sendJson(session.ws, { type: "stt", session_id: session.sessionId, text });
-
-  session.chatHistory.push({ role: "user", content: text });
-
-  const ac = new AbortController();
-  session.abortController = ac;
   try {
-    const reply = await llmChat(session.chatHistory, session.systemPrompt, ac.signal);
-    if (ac.signal.aborted) return;
-
-    log("llm", reply);
-    session.chatHistory.push({ role: "assistant", content: reply });
-    sendJson(session.ws, { type: "llm", session_id: session.sessionId, emotion: "happy", text: reply });
-    sendJson(session.ws, { type: "tts", state: "start", session_id: session.sessionId });
-    sendJson(session.ws, { type: "tts", state: "sentence_start", session_id: session.sessionId, text: reply });
-
-    const frames = await ttsToOpusFrames(reply, session.outputAudioParams.sample_rate);
-    for (const f of frames) {
-      if (ac.signal.aborted) break;
-      sendBinary(session.ws, f, session.protocolVersion);
-      await new Promise((r) => setTimeout(r, 50));
+    const text = await asrOpus(packets);
+    if (!text) {
+      session.state = "idle";
+      if (resume) resumeListening(session);
+      return;
     }
 
-    if (!ac.signal.aborted) {
-      sendJson(session.ws, { type: "tts", state: "stop", session_id: session.sessionId });
+    log("asr", text);
+    sendJson(session.ws, { type: "stt", session_id: session.sessionId, text });
+
+    session.chatHistory.push({ role: "user", content: text });
+
+    const ac = new AbortController();
+    session.abortController = ac;
+    try {
+      const reply = (await llmChat(session.chatHistory, session.systemPrompt || globalSystemPrompt, ac.signal)) || "嗯？你想说什么呀？";
+      if (ac.signal.aborted) return;
+
+      log("llm", reply);
+      session.chatHistory.push({ role: "assistant", content: reply });
+      sendJson(session.ws, { type: "llm", session_id: session.sessionId, emotion: "happy", text: reply });
+      sendJson(session.ws, { type: "tts", state: "start", session_id: session.sessionId });
+      sendJson(session.ws, { type: "tts", state: "sentence_start", session_id: session.sessionId, text: reply });
+
+      const frames = await ttsToOpusFrames(reply, session.outputAudioParams.sample_rate);
+      for (const f of frames) {
+        if (ac.signal.aborted) break;
+        sendBinary(session.ws, f, session.protocolVersion);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      if (!ac.signal.aborted) {
+        sendJson(session.ws, { type: "tts", state: "stop", session_id: session.sessionId });
+      }
+    } catch (e: any) {
+      log("pipeline", e.message);
+    } finally {
+      session.abortController = null;
+      session.state = "idle";
+      if (resume) resumeListening(session);
     }
   } catch (e: any) {
-    log("pipeline", e.message);
-  } finally {
-    session.abortController = null;
+    log("pipeline", `asr error: ${e.message}`);
     session.state = "idle";
+    if (resume) resumeListening(session);
   }
+}
+
+function resumeListening(session: DeviceSession) {
+  handleListen(session, { state: "start", mode: "auto" });
 }
 
 function handleHello(session: DeviceSession, msg: any) {
@@ -339,14 +430,103 @@ function handleHello(session: DeviceSession, msg: any) {
   log("hello", `${session.deviceId} session=${session.sessionId} v${session.protocolVersion}`);
 }
 
+let listenTimers = new Map<string, NodeJS.Timeout>();
+
+const VAD_SILENCE_MS = 1000;
+const VAD_MAX_LISTEN_MS = 10000;
+const VAD_SCHEDULE_MS = 2000; // check every 2s (Python VAD is expensive)
+
+function scheduleVad(session: DeviceSession) {
+  listenTimers.set(session.deviceId, setTimeout(() => {
+    if (session.state !== "listening") return;
+    vadTick(session);
+  }, VAD_SCHEDULE_MS));
+}
+
+function runVadCheck(frames: Buffer[]): { speaking: boolean; rms: number } {
+  if (frames.length < 5) return { speaking: false, rms: 0 };
+  const d = mkdtempSync(join(tmpdir(), "xz-vad-"));
+  const rawPath = join(d, "audio.raw");
+  try {
+    // Only check last ~1 second (16 frames at 60ms)
+    const recent = frames.slice(-16);
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(recent.length);
+    const parts = [header];
+    for (const pkt of recent) {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(pkt.length);
+      parts.push(len, pkt);
+    }
+    writeFileSync(rawPath, Buffer.concat(parts));
+    const py = ensurePyHelper();
+    const out = execSync(`python "${py}" vad "${rawPath}"`, { timeout: 10000 }).toString().trim();
+    log("vad", `py output: ${out}`);
+    const r = JSON.parse(out);
+    return { speaking: r.speaking, rms: r.rms || 0 };
+  } catch (e: any) {
+    log("vad", `check error: ${e.message}`);
+    return { speaking: false, rms: 0 };
+  } finally {
+    try { execSync(`del /f /q "${d}" 2>nul`, { shell: "cmd.exe" }); } catch { }
+  }
+}
+
+function vadTick(session: DeviceSession) {
+  const frames = session.audioBuffer;
+  if (Date.now() - session.listenStart > VAD_MAX_LISTEN_MS) {
+    log("vad", "max listening time, force processing");
+    session.state = "idle";
+    processPipeline(session);
+    return;
+  }
+  if (frames.length < 8) { scheduleVad(session); return; }
+
+  const result = runVadCheck(frames);
+
+  if (frames.length % 34 < 17) {
+    log("vad", `frames=${frames.length} speaking=${result.speaking} rms=${result.rms} wasSpeaking=${session.wasSpeaking}`);
+  }
+
+  if (result.speaking) {
+    session.wasSpeaking = true;
+    session.silenceStart = null;
+    scheduleVad(session);
+    return;
+  }
+
+  if (!session.wasSpeaking) {
+    if (frames.length > 500) session.audioBuffer = frames.slice(-300);
+    scheduleVad(session);
+    return;
+  }
+
+  if (!session.silenceStart) session.silenceStart = Date.now();
+  const silenceDuration = Date.now() - session.silenceStart;
+
+  if (silenceDuration >= VAD_SILENCE_MS) {
+    log("vad", `speech ended (${silenceDuration}ms silence, ${frames.length} frames)`);
+    session.state = "idle";
+    processPipeline(session);
+  } else {
+    scheduleVad(session);
+  }
+}
+
 function handleListen(session: DeviceSession, msg: any) {
   if (msg.state === "start") {
     session.state = "listening";
     session.audioBuffer = [];
+    session.wasSpeaking = false;
+    session.silenceStart = null;
+    session.listenStart = Date.now();
     log("listen", `start ${msg.mode || "auto"}`);
+    clearTimeout(listenTimers.get(session.deviceId));
+    scheduleVad(session);
   } else if (msg.state === "stop") {
+    clearTimeout(listenTimers.get(session.deviceId));
     session.state = "idle";
-    processPipeline(session);
+    processPipeline(session, false);
   }
 }
 
@@ -373,6 +553,7 @@ function startServer(port: number) {
       outputAudioParams: { format: "opus", sample_rate: 24000, channels: 1, frame_duration: 60 },
       state: "idle", audioBuffer: [], createdAt: Date.now(), lastActivity: Date.now(),
       abortController: null, chatHistory: [], systemPrompt: "",
+      wasSpeaking: false, silenceStart: null, listenStart: 0,
     };
     sessions.set(deviceId, s);
 
@@ -382,23 +563,27 @@ function startServer(port: number) {
     ws.on("message", (raw, isBinary) => {
       // ws v8+ sends ALL data as Buffer; isBinary distinguishes frame type
       if (isBinary) {
-        if (s.state === "listening") s.audioBuffer.push(extractPayload(Buffer.isBuffer(raw) ? raw : Buffer.from(raw), s.protocolVersion));
+        if (s.state === "listening") {
+          s.audioBuffer.push(extractPayload(Buffer.isBuffer(raw) ? raw : Buffer.from(raw), s.protocolVersion));
+          if (s.audioBuffer.length % 50 === 0) log("audio", `${s.audioBuffer.length} frames, ~${((s.audioBuffer.length * s.inputAudioParams.frame_duration) / 1000).toFixed(1)}s`);
+        }
         return;
       }
       let msg: any;
-      try { msg = JSON.parse(raw.toString()); } catch { return; }
-      s.lastActivity = Date.now();
-      switch (msg.type) {
-        case "hello": handleHello(s, msg); break;
-        case "listen": handleListen(s, msg); break;
-        case "abort":
-          if (s.abortController) s.abortController.abort();
-          s.abortController = null;
-          s.state = "idle";
-          sendJson(ws, { type: "tts", state: "stop", session_id: s.sessionId });
-          break;
-        case "goodbye": cleanSession(deviceId); break;
-      }
+  try { msg = JSON.parse(raw.toString()); } catch { log("ws", `unparseable: ${raw.toString().slice(0, 100)}`); return; }
+  s.lastActivity = Date.now();
+  log("ws", `${msg.type} ${JSON.stringify(msg).slice(0, 200)}`);
+  switch (msg.type) {
+    case "hello": handleHello(s, msg); break;
+    case "listen": handleListen(s, msg); break;
+    case "abort":
+      if (s.abortController) s.abortController.abort();
+      s.abortController = null;
+      s.state = "idle";
+      sendJson(ws, { type: "tts", state: "stop", session_id: s.sessionId });
+      break;
+    case "goodbye": cleanSession(deviceId); break;
+  }
     });
     ws.on("close", () => cleanSession(deviceId));
     ws.on("error", () => cleanSession(deviceId));
@@ -411,16 +596,21 @@ export default function (pi: ExtensionAPI) {
   let server: ReturnType<typeof startServer> | null = null;
 
   pi.registerCommand("xiaozhi", {
-    description: "Manage Xiaozhi server: start|stop|status|port|sysprompt|session",
+    description: "Manage Xiaozhi server: start (--sysprompt ...)|stop|status|port|sysprompt|session",
     getArgumentCompletions: (p) => ["start", "stop", "status", "port", "sysprompt", "session"].filter((c) => c.startsWith(p)).map((c) => ({ value: c, label: c })),
     handler: async (args, ctx) => {
-      const [cmd, ...rest] = args.trim().split(/\s+/);
+      const parts = args.trim().split(/\s+--sysprompt\s+/);
+      const subcmd = parts[0].trim();
+      const sysprompt = parts[1]?.trim() || "";
+      const [cmd, ...rest] = subcmd.split(/\s+/);
       switch (cmd || "status") {
         case "start": {
           if (server) { ctx.ui.notify("xiaozhi server already running", "info"); return; }
           const p = parseInt(rest[0] || String(XIAOZHI_PORT), 10);
+          if (sysprompt) globalSystemPrompt = sysprompt;
           server = startServer(p);
-          ctx.ui.notify(`xiaozhi server running on ws://0.0.0.0:${p}`, "info");
+          const spInfo = globalSystemPrompt ? ` | sysprompt: "${globalSystemPrompt.slice(0, 30)}${globalSystemPrompt.length > 30 ? "..." : ""}"` : "";
+          ctx.ui.notify(`xiaozhi server running on ws://0.0.0.0:${p}${spInfo}`, "info");
           break;
         }
         case "stop": {
@@ -434,8 +624,9 @@ export default function (pi: ExtensionAPI) {
         }
         case "status": {
           const lines = [`server: ${server ? "running" : "stopped"} | ${sessions.size} device(s)`];
+          if (globalSystemPrompt) lines.push(`  global sysprompt: "${globalSystemPrompt.slice(0, 60)}${globalSystemPrompt.length > 60 ? "..." : ""}"`);
           for (const [id, s] of sessions) {
-            const sp = s.systemPrompt ? s.systemPrompt.slice(0, 40).replace(/\n/g, " ") : "(default)";
+            const sp = s.systemPrompt ? s.systemPrompt.slice(0, 40).replace(/\n/g, " ") : "(global)";
             lines.push(`  ${id} [${s.state}] hist=${s.chatHistory.length} sp="${sp}"`);
           }
           ctx.ui.notify(lines.join("\n"), "info");
@@ -484,6 +675,7 @@ export default function (pi: ExtensionAPI) {
     setImmediate(() => {
       if (!server) {
         const port = parseInt(process.env.XIAOZHI_PORT || String(XIAOZHI_PORT), 10);
+        if (process.env.XIAOZHI_SYSPROMPT) globalSystemPrompt = process.env.XIAOZHI_SYSPROMPT;
         server = startServer(port);
       }
     });
