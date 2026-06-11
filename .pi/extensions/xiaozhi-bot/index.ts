@@ -34,11 +34,16 @@ interface DeviceSession {
   listenStart: number;
 }
 
+let debugMode = false;
 const sessions = new Map<string, DeviceSession>();
 let globalSystemPrompt = "";
 
-function log(tag: string, msg: string) {
+function info(tag: string, msg: string) {
   console.log(`[xiaozhi:${tag}] ${msg}`);
+}
+
+function log(tag: string, msg: string) {
+  if (debugMode) console.log(`[xiaozhi:${tag}] ${msg}`);
 }
 
 function genId(): string {
@@ -427,7 +432,7 @@ function handleHello(session: DeviceSession, msg: any) {
     session_id: session.sessionId,
     audio_params: session.outputAudioParams,
   });
-  log("hello", `${session.deviceId} session=${session.sessionId} v${session.protocolVersion}`);
+  info("hello", `${session.deviceId} session=${session.sessionId} v${session.protocolVersion}`);
 }
 
 let listenTimers = new Map<string, NodeJS.Timeout>();
@@ -535,13 +540,14 @@ function cleanSession(id: string) {
   if (!s) return;
   if (s.abortController) s.abortController.abort();
   try { s.ws.close(); } catch { }
+  info("session", `disconnected ${id}`);
   sessions.delete(id);
 }
 
 function startServer(port: number) {
   const wss = new WebSocketServer({ port });
-  wss.on("listening", () => log("server", `ws://0.0.0.0:${port}`));
-  wss.on("error", (e) => log("server", e.message));
+  wss.on("listening", () => info("server", `ws://0.0.0.0:${port}`));
+  wss.on("error", (e) => info("server", e.message));
 
   wss.on("connection", (ws, req) => {
     const deviceId = (req.headers["device-id"] as string) || `dev-${genId().slice(0, 6)}`;
@@ -570,7 +576,7 @@ function startServer(port: number) {
         return;
       }
       let msg: any;
-  try { msg = JSON.parse(raw.toString()); } catch { log("ws", `unparseable: ${raw.toString().slice(0, 100)}`); return; }
+  try { msg = JSON.parse(raw.toString()); } catch { info("ws", `unparseable: ${raw.toString().slice(0, 100)}`); return; }
   s.lastActivity = Date.now();
   log("ws", `${msg.type} ${JSON.stringify(msg).slice(0, 200)}`);
   switch (msg.type) {
@@ -596,7 +602,7 @@ export default function (pi: ExtensionAPI) {
   let server: ReturnType<typeof startServer> | null = null;
 
   pi.registerCommand("xiaozhi", {
-    description: "Manage Xiaozhi server: start (--sysprompt ...)|stop|status|port|sysprompt|session",
+    description: "Manage Xiaozhi server: start [--debug] [--sysprompt ...]|stop|status|port|sysprompt|session",
     getArgumentCompletions: (p) => ["start", "stop", "status", "port", "sysprompt", "session"].filter((c) => c.startsWith(p)).map((c) => ({ value: c, label: c })),
     handler: async (args, ctx) => {
       const parts = args.trim().split(/\s+--sysprompt\s+/);
@@ -606,7 +612,9 @@ export default function (pi: ExtensionAPI) {
       switch (cmd || "status") {
         case "start": {
           if (server) { ctx.ui.notify("xiaozhi server already running", "info"); return; }
-          const p = parseInt(rest[0] || String(XIAOZHI_PORT), 10);
+          const portIdx = rest.findIndex(a => /^\d+$/.test(a));
+          const p = portIdx >= 0 ? parseInt(rest[portIdx], 10) : XIAOZHI_PORT;
+          if (rest.includes("--debug")) debugMode = true;
           if (sysprompt) globalSystemPrompt = sysprompt;
           server = startServer(p);
           const spInfo = globalSystemPrompt ? ` | sysprompt: "${globalSystemPrompt.slice(0, 30)}${globalSystemPrompt.length > 30 ? "..." : ""}"` : "";
@@ -675,6 +683,7 @@ export default function (pi: ExtensionAPI) {
     setImmediate(() => {
       if (!server) {
         const port = parseInt(process.env.XIAOZHI_PORT || String(XIAOZHI_PORT), 10);
+        if (process.env.XIAOZHI_DEBUG) debugMode = true;
         if (process.env.XIAOZHI_SYSPROMPT) globalSystemPrompt = process.env.XIAOZHI_SYSPROMPT;
         server = startServer(port);
       }

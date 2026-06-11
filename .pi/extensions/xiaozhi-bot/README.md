@@ -5,8 +5,8 @@
 ## 特点
 
 - **免编译**：纯 TypeScript + Python 脚本，无需 CGO、DLL
-- **本地 ASR**：用 faster-whisper，不依赖任何付费 API key
-- **高质量 TTS**：用 edge-tts (微软神经语音，中文 Xiaoxiao 语音)
+- **云端 ASR**：用 Google Speech Recognition，免费免 API key，响应极快
+- **萌系 TTS**：用 edge-tts 微软神经语音（少女音 + 升调），可自定义声线和音高
 - **灵活 LLM**：用 pi-ai 对接 30+ 模型提供商 (DeepSeek、OpenAI、Claude 等)
 - **设备级性格**：每个 ESP32 设备独立 system prompt，自定义人设
 - **即装即用**：一行命令启动
@@ -23,9 +23,17 @@
 
 ### Python 包
 
+| 包名 | pip 安装名 | 用途 |
+|------|-----------|------|
+| [PyAV](https://github.com/PyAV-Org/PyAV) | `av` | OGG Opus 容器封装/解封装（Python C 扩展） |
+| [SpeechRecognition](https://github.com/Uberi/speech_recognition) | `SpeechRecognition` | Google Speech Recognition 语音识别 |
+| [edge-tts](https://github.com/rany2/edge-tts) | `edge-tts` | 微软神经语音 TTS（通过 `edge-tts` CLI 或 `python -m edge_tts` 调用） |
+
 ```bash
-pip install edge-tts faster-whisper av
+pip install av SpeechRecognition edge-tts
 ```
+
+> **注意**：`edge-tts` 优先通过 `uvx edge-tts` 调用（自动下载，无需预先 pip install），失败时回退到 `python -m edge_tts`。推荐装好以防 uvx 不可用。
 
 ## 安装
 
@@ -92,6 +100,7 @@ pi
 | 命令 | 说明 |
 |------|------|
 | `/xiaozhi start [端口]` | 启动服务器 |
+| `/xiaozhi start [端口] --sysprompt "提示词"` | 启动并设置全局 system prompt（设备级未设置时回退到此值） |
 | `/xiaozhi stop` | 停止服务器 |
 | `/xiaozhi status` | 查看服务器和设备状态 |
 | `/xiaozhi port <端口>` | 设置端口（需 stop 后生效） |
@@ -139,9 +148,9 @@ ws://<你的IP地址>:8989
 ESP32 ──WebSocket──→ xiaozhi-bot (pi 扩展)
                         │
                         ├── 接收 Opus 音频帧
-                        ├── faster-whisper 语音识别 (→ 文本)
+                        ├── Google Speech Recognition (→ 文本)
                         ├── pi-ai LLM  对话处理 (→ 回复文本)
-                        ├── edge-tts   文字转语音 (→ MP3)
+                        ├── edge-tts   文字转语音 (→ MP3) + 升调
                         ├── ffmpeg     格式转换 (→ Opus 帧)
                         └── WebSocket 发送音频帧回 ESP32
 ```
@@ -151,9 +160,9 @@ ESP32 ──WebSocket──→ xiaozhi-bot (pi 扩展)
 | 环节 | 技术 | 说明 |
 |------|------|------|
 | WebSocket 服务器 | `ws` (Node.js) | 处理 ESP32 连接和协议 |
-| 语音识别 (ASR) | faster-whisper (Python) | 本地运行，base 模型 |
+| 语音识别 (ASR) | Google Speech Recognition (Python) | 免费免 API key，响应快 |
 | 对话生成 (LLM) | pi-ai (TypeScript) | 使用 pi 已配置的模型 |
-| 语音合成 (TTS) | edge-tts (Python) | 微软神经语音 |
+| 语音合成 (TTS) | edge-tts (Python) | 微软神经语音，可调声线和音高 |
 | 音频转换 | ffmpeg | Opus ↔ WAV/MP3 互转 |
 | OGG 容器 | PyAV (Python) | Opus 包封装和解包 |
 
@@ -185,6 +194,8 @@ pi config
 |------|--------|------|
 | `XIAOZHI_BOT` | - | 设为 `1` 时自动启动服务器 |
 | `XIAOZHI_PORT` | `8989` | WebSocket 服务器端口 |
+| `XIAOZHI_TTS_VOICE` | `zh-CN-XiaoyiNeural` | TTS 声线（如 `zh-CN-XiaobeiNeural` 童声） |
+| `XIAOZHI_TTS_PITCH` | `+20Hz` | TTS 音高偏移（如 `+30Hz` 更萌，`-10Hz` 更沉稳） |
 
 ## 开发
 
@@ -214,9 +225,18 @@ node .pi/extensions/xiaozhi-bot/full-test.mjs  # 完整管线测试
 
 ## 常见问题
 
-### ASR 识别不准
+### ESP32 音频噪音大、语音识别不准
 
-faster-whisper 默认使用 `base` 模型。如需更高准确率，可将 `audio.py` 中的 `"base"` 改为 `"small"`、`"medium"` 或 `"large-v3"`。模型越大越慢但准确率越高。
+ESP32 板载麦克风容易采集到电路噪声（尤其 INMP441 + MAX98357 共用电源时），需要在 `idf.py menuconfig` 中开启硬件降噪：
+
+```
+Component config → ESP Speech Recognition → Select noise suppression model
+  → Deep noise suppression v2 (nsnet2)
+```
+
+路径确认：`idf.py menuconfig` → `Component config` → `ESP Speech Recognition` → `Select noise suppression model` → 选 `Deep noise suppression v2 (nsnet2)`
+
+保存后重新编译烧录即可。ESP32-S3 + PSRAM 默认已启用降噪，但如果没有配置降噪模型，降噪不会生效。
 
 ### 音频播放卡顿
 
