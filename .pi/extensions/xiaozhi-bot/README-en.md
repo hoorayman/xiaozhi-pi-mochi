@@ -1,6 +1,6 @@
 # xiaozhi-bot — Voice Chatbot Backend for xiaozhi-esp32, powered by pi-agent
 
-A [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) voice chatbot backend built on [pi-agent](https://opencode.ai)'s extension system.
+A [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) voice chatbot backend built on [pi-agent](https://github.com/earendil-works/pi)'s extension system.
 
 ## Features
 
@@ -16,7 +16,7 @@ A [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) voice chatbot backend bui
 | Dependency | Version | Purpose |
 |------------|---------|---------|
 | [Node.js](https://nodejs.org/) | >= 18 | pi-agent runtime |
-| [pi-agent](https://opencode.ai) | >= 0.78 | AI agent framework |
+| [pi-agent](https://github.com/earendil-works/pi) | >= 0.78 | AI agent framework |
 | [Python](https://www.python.org/) | >= 3.10 | Audio processing scripts |
 | [ffmpeg](https://ffmpeg.org/) | any | Audio format conversion |
 | [uvx](https://docs.astral.sh/uv/) or Python | - | edge-tts runner |

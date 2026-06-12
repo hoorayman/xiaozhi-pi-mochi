@@ -1,6 +1,6 @@
 # xiaozhi-bot — 基于 pi-agent 的小智语音聊天机器人后端
 
-用 [pi-agent](https://opencode.ai) 的扩展系统构建的 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 语音聊天机器人后端。
+用 [pi-agent](https://github.com/earendil-works/pi) 的扩展系统构建的 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 语音聊天机器人后端。
 
 ## 特点
 
@@ -16,7 +16,7 @@
 | 依赖 | 版本 | 用途 |
 |------|------|------|
 | [Node.js](https://nodejs.org/) | >= 18 | 运行 pi-agent |
-| [pi-agent](https://opencode.ai) | >= 0.78 | AI agent 框架 |
+| [pi-agent](https://github.com/earendil-works/pi) | >= 0.78 | AI agent 框架 |
 | [Python](https://www.python.org/) | >= 3.10 | 运行音频处理脚本 |
 | [ffmpeg](https://ffmpeg.org/) | 任意版本 | 音频格式转换 |
 | [uvx](https://docs.astral.sh/uv/) 或 Python | - | 运行 edge-tts |
