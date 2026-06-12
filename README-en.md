@@ -6,6 +6,7 @@ A [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) voice chatbot backend bui
 
 - **No compilation needed**: Pure TypeScript + Python scripts, zero CGO/DLL
 - **Cloud ASR**: Google Speech Recognition — free, no API key, fast response
+- **Mochi faces (mymochi)**: OLED cute face animations, 8 emotions cycling
 - **Cute TTS**: Microsoft neural voices via edge-tts (young female voice + pitch boost), fully customizable
 - **Flexible LLM**: pi-ai integration supports 30+ model providers (DeepSeek, OpenAI, Claude, etc.)
 - **Per-device persona**: Independent system prompt for each ESP32 device

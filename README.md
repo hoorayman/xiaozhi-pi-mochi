@@ -6,6 +6,7 @@
 
 - **免编译**：纯 TypeScript + Python 脚本，无需 CGO、DLL
 - **云端 ASR**：用 Google Speech Recognition，免费免 API key，响应极快
+- **麻薯表情（mymochi）**：OLED 可爱脸动画，8 种情绪循环展示
 - **萌系 TTS**：用 edge-tts 微软神经语音（少女音 + 升调），可自定义声线和音高
 - **灵活 LLM**：用 pi-ai 对接 30+ 模型提供商 (DeepSeek、OpenAI、Claude 等)
 - **设备级性格**：每个 ESP32 设备独立 system prompt，自定义人设
